@@ -1,0 +1,252 @@
+﻿#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// ------------------------------------------------------------
+// Data structures
+// ------------------------------------------------------------
+struct Triangle {
+    vec4 v0;   // screen-space: x,y,z,w
+    vec4 v1;
+    vec4 v2;
+    vec4 color;
+};
+
+struct Node {
+    int triIndex;
+    int next;
+};
+
+// Triangle data
+layout(std430, binding = 0) buffer Triangles {
+    Triangle triangles[];
+};
+
+// Per-pixel linked list heads
+layout(std430, binding = 1) buffer PixelHeads {
+    int head[];
+};
+
+// Linked list node pool
+layout(std430, binding = 2) buffer NodePool {
+    Node nodes[];
+};
+
+// Output image
+layout(rgba32f, binding = 4) uniform writeonly image2D outImage;
+
+uniform ivec2 uResolution;
+
+// ------------------------------------------------------------
+// Polygon clipping helpers
+// ------------------------------------------------------------
+
+// Clip polygon polyIn[0..nIn-1] against half-plane dot(n, p) + off >= 0
+int clipPolygon(
+    in vec2 polyIn[16], int nIn,
+    out vec2 polyOut[16],
+    vec2 n, float off)
+{
+    int nOut = 0;
+
+    for (int i = 0; i < nIn; ++i) {
+        vec2 A = polyIn[i];
+        vec2 B = polyIn[(i + 1) % nIn];
+
+        float da = dot(n, A) + off;
+        float db = dot(n, B) + off;
+
+        bool ina = da >= 0.0;
+        bool inb = db >= 0.0;
+
+        if (ina && inb) {
+            // B is inside
+            polyOut[nOut++] = B;
+        }
+        else if (ina && !inb) {
+            // A in, B out → intersection
+            float t = da / (da - db);
+            polyOut[nOut++] = mix(A, B, t);
+        }
+        else if (!ina && inb) {
+            // A out, B in → intersection + B
+            float t = da / (da - db);
+            polyOut[nOut++] = mix(A, B, t);
+            polyOut[nOut++] = B;
+        }
+    }
+
+    return nOut;
+}
+
+float polygonArea(vec2 poly[16], int n) {
+    float A = 0.0;
+    for (int i = 0; i < n; ++i) {
+        vec2 a = poly[i];
+        vec2 b = poly[(i + 1) % n];
+        A += a.x * b.y - b.x * a.y;
+    }
+    return abs(A) * 0.5;
+}
+
+// ------------------------------------------------------------
+// Triangle → pixel clipping
+// ------------------------------------------------------------
+int clipTriangleToPixel(
+    Triangle t,
+    ivec2 pixel,
+    out vec2 poly[16])
+{
+    vec2 p0 = t.v0.xy;
+    vec2 p1 = t.v1.xy;
+    vec2 p2 = t.v2.xy;
+
+    vec2 A[16];
+    vec2 B[16];
+
+    A[0] = p0;
+    A[1] = p1;
+    A[2] = p2;
+    int n = 3;
+
+    float x0 = float(pixel.x);
+    float y0 = float(pixel.y);
+    float x1 = x0 + 1.0;
+    float y1 = y0 + 1.0;
+
+    // x >= x0
+    n = clipPolygon(A, n, B, vec2(1,0), -x0);
+    if (n == 0) return 0;
+
+    // x <= x1
+    n = clipPolygon(B, n, A, vec2(-1,0), x1);
+    if (n == 0) return 0;
+
+    // y >= y0
+    n = clipPolygon(A, n, B, vec2(0,1), -y0);
+    if (n == 0) return 0;
+
+    // y <= y1
+    n = clipPolygon(B, n, A, vec2(0,-1), y1);
+    if (n == 0) return 0;
+
+    for (int i = 0; i < n; ++i)
+        poly[i] = A[i];
+
+    return n;
+}
+
+// ------------------------------------------------------------
+// Depth interpolation
+// ------------------------------------------------------------
+float depthAtPoint(Triangle t, vec2 p) {
+    vec2 a = t.v0.xy;
+    vec2 b = t.v1.xy;
+    vec2 c = t.v2.xy;
+
+    vec2 v0 = b - a;
+    vec2 v1 = c - a;
+    vec2 v2 = p - a;
+
+    float d00 = dot(v0, v0);
+    float d01 = dot(v0, v1);
+    float d11 = dot(v1, v1);
+    float d20 = dot(v2, v0);
+    float d21 = dot(v2, v1);
+
+    float denom = d00 * d11 - d01 * d01;
+    float v = (d11 * d20 - d01 * d21) / denom;
+    float w = (d00 * d21 - d01 * d20) / denom;
+    float u = 1.0 - v - w;
+
+    return u * t.v0.z + v * t.v1.z + w * t.v2.z;
+}
+
+float polygonMinDepth(Triangle t, vec2 poly[16], int n) {
+    float d = 1e30;
+    for (int i = 0; i < n; ++i)
+        d = min(d, depthAtPoint(t, poly[i]));
+    return d;
+}
+
+// ------------------------------------------------------------
+// Main compute shader
+// ------------------------------------------------------------
+struct PolyInfo {
+    int triIndex;
+    float depth;
+    float area;
+    vec2 poly[16];
+    int n;
+};
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= uResolution.x || pixel.y >= uResolution.y)
+        return;
+
+    int idx = pixel.y * uResolution.x + pixel.x;
+
+    // Gather triangles for this pixel
+    int node = head[idx];
+    PolyInfo polys[16];
+    int polyCount = 0;
+
+    while (node != -1 && polyCount < 16) {
+        int triIndex = nodes[node].triIndex;
+        Triangle t = triangles[triIndex];
+
+        vec2 clipped[16];
+        int n = clipTriangleToPixel(t, pixel, clipped);
+
+        if (n > 0) {
+            float A = polygonArea(clipped, n);
+            if (A > 0.0) {
+                polys[polyCount].triIndex = triIndex;
+                polys[polyCount].area = A;
+                polys[polyCount].n = n;
+
+                for (int i = 0; i < n; ++i)
+                    polys[polyCount].poly[i] = clipped[i];
+
+                polys[polyCount].depth = polygonMinDepth(t, clipped, n);
+                polyCount++;
+            }
+        }
+
+        node = nodes[node].next;
+    }
+
+    if (polyCount == 0) {
+        imageStore(outImage, pixel, vec4(0,0,0,1));
+        return;
+    }
+
+    // Sort polygons by depth (front to back)
+    for (int i = 0; i < polyCount; ++i)
+        for (int j = i+1; j < polyCount; ++j)
+            if (polys[j].depth < polys[i].depth) {
+                PolyInfo tmp = polys[i];
+                polys[i] = polys[j];
+                polys[j] = tmp;
+            }
+
+    // Visibility resolve (simple area-based front-to-back)
+    float covered = 0.0;
+    vec3 finalColor = vec3(0);
+
+    for (int i = 0; i < polyCount; ++i) {
+        float A = polys[i].area;
+
+        float visible = max(0.0, A - covered);
+        if (visible > 0.0) {
+            vec3 color = triangles[polys[i].triIndex].color.rgb;
+            finalColor += color * visible;
+            covered += visible;
+        }
+
+        if (covered >= 1.0)
+            break;
+    }
+
+    imageStore(outImage, pixel, vec4(finalColor, 1.0));
+}
